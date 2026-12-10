@@ -11,6 +11,32 @@ st.title("🚀  股票長勝法則 - 全自動即時估值與 CCASS 籌碼監控
 st.caption("本系統已對接 yfinance API 與 CCASS 爬蟲，實現一鍵自動化數據抓取與 5S 矩陣計算。")
 
 # ==================== 核心功能：自動化數據抓取函數 ====================
+def _pos_num(v):
+    """只接受 >0 的實數；None / NaN / 0 / 負數一律當 0（yfinance 缺漏值經常係 NaN，唔係 None）"""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return 0
+    if f != f or f <= 0:  # NaN 或 <= 0
+        return 0
+    return f
+
+
+def _fi_get(fi, *keys):
+    """fast_info 兼容讀取：先試 .get，再試 []，再試 attribute"""
+    for k in keys:
+        try:
+            v = fi.get(k)
+        except Exception:
+            try:
+                v = fi[k]
+            except Exception:
+                v = getattr(fi, k, None)
+        if v:
+            return v
+    return None
+
+
 @st.cache_data(ttl=3600)
 def fetch_financial_data(ticker_code):
     """ 使用 yfinance 抓取財報與即時股價 """
@@ -19,8 +45,37 @@ def fetch_financial_data(ticker_code):
         info = stock.info
 
         comp_name = info.get('longName', '未知公司')
-        current_price = info.get('currentPrice', info.get('regularMarketPrice', 0.0))
-        total_shares = info.get('sharesOutstanding', 0)
+        # 注意：yfinance 的 info 經常缺 currentPrice / sharesOutstanding
+        # （值為 None 或 NaN 時 dict.get 的預設值唔會生效），要用多重後備
+        current_price = _pos_num(info.get('currentPrice')) or _pos_num(info.get('regularMarketPrice'))
+        total_shares = _pos_num(info.get('sharesOutstanding')) or _pos_num(info.get('impliedSharesOutstanding'))
+        # 後備 1：fast_info（較少缺漏）
+        try:
+            fi = stock.fast_info
+            if not current_price:
+                current_price = _pos_num(_fi_get(fi, 'lastPrice', 'last_price'))
+            if not total_shares:
+                total_shares = _pos_num(_fi_get(fi, 'sharesOutstanding'))
+        except Exception:
+            pass
+        # 後備 2：最近 5 日收市價（跳過 NaN）
+        if not current_price:
+            try:
+                hist = stock.history(period='5d')
+                if hist is not None and not hist.empty:
+                    closes = hist['Close'].dropna()
+                    if not closes.empty:
+                        current_price = float(closes.iloc[-1])
+            except Exception:
+                pass
+        # 後備 3：市值 / 股價 推算總股數
+        if not total_shares and current_price:
+            try:
+                mc = _pos_num(info.get('marketCap'))
+                if mc:
+                    total_shares = mc / current_price
+            except Exception:
+                pass
 
         cashflow = stock.cashflow
         balance_sheet = stock.balance_sheet
@@ -341,6 +396,9 @@ if 'search_triggered' in st.session_state and st.session_state['fin_res']['succe
 
     st.success(f"已成功自動更新數據！公司名稱: **{data['comp_name']}** | 即時股價: **${current_price}**")
 
+    if current_price <= 0 or total_shares <= 0:
+        st.warning("⚠️ yfinance 未能提供即時股價或總股數，BVPS、PB、EPS 及 5S 價格未能準確計算。請稍後再試，或改用另一隻股票。")
+
     col1, col2 = st.columns([2, 1])
 
     with col1:
@@ -350,13 +408,13 @@ if 'search_triggered' in st.session_state and st.session_state['fin_res']['succe
 
         coe_pass = "✅ 達標 (Pass)" if coe >= 20 else "❌ 未達標 (Fail)"
         mc2.metric("COE 報酬率 (目標 >20%)", f"{coe:.2f}%", delta=coe_pass)
-        mc3.metric("極致安全打劫價 (Min Price)", f"${min_price:.2f}")
+        mc3.metric("極致安全打劫價 (Min Price)", f"${min_price:.2f}" if min_price > 0 else "—")
 
         # 添加 BVPS 和 PB 比率顯示
         mb1, mb2, mb3 = st.columns(3)
-        mb1.metric("每股資產淨值 (BVPS)", f"${bvps:.2f}")
-        pb_status = "✅ 低估" if pb_ratio < 1.0 else "⚠️ 合理" if pb_ratio < 1.5 else "❌ 高估"
-        mb2.metric("PB 比率 (目標 <1.0)", f"{pb_ratio:.2f}x", delta=pb_status)
+        mb1.metric("每股資產淨值 (BVPS)", f"${bvps:.2f}" if bvps > 0 else "—")
+        pb_status = "⚠️ 無數據" if bvps <= 0 else "✅ 低估" if pb_ratio < 1.0 else "⚠️ 合理" if pb_ratio < 1.5 else "❌ 高估"
+        mb2.metric("PB 比率 (目標 <1.0)", f"{pb_ratio:.2f}x" if bvps > 0 else "—", delta=pb_status)
         mb3.metric("股東權益 (Equity)", f"${equity:,.0f}")
 
         # 添加 ROE 顯示
@@ -364,7 +422,8 @@ if 'search_triggered' in st.session_state and st.session_state['fin_res']['succe
         roe_status = "✅ 優秀" if roe >= 15 else "⚠️ 良好" if roe >= 10 else "❌ 需改善"
         rb1.metric("股東權益報酬率 (ROE)", f"{roe:.2f}%", delta=roe_status)
         rb2.metric("淨利潤 (Net Income)", f"${net_income:,.0f}")
-        rb3.metric("每股盈利 (EPS)", f"${(net_income / total_shares):.4f}")
+        eps = (net_income / total_shares) if total_shares and total_shares > 0 else None
+        rb3.metric("每股盈利 (EPS)", f"${eps:.4f}" if eps is not None else "—")
 
         st.markdown("### 🏷️ 5S 價格驗證與覆核 (Price-Value Verification)")
         price_df = pd.DataFrame({
@@ -393,7 +452,7 @@ if 'search_triggered' in st.session_state and st.session_state['fin_res']['succe
             st.json({
                 "總股數": total_shares, "經營活動現金流 (OCF)": ocf, "資本開支 (CE)": ce,
                 "股東權益 (Equity)": equity, "存貨 (Inventory)": inventory,
-                "應收賬款 (AR)": ar, "現金及銀行結餘": cash, "總負債 (TL)": total_liability, "每股資產淨值 (BVPS)": round(bvps, 2), "PB 比率": round(pb_ratio, 2), "股東權益報酬率 (ROE)": round(roe, 2), "每股盈利 (EPS)": round(net_income / total_shares, 4)
+                "應收賬款 (AR)": ar, "現金及銀行結餘": cash, "總負債 (TL)": total_liability, "每股資產淨值 (BVPS)": round(bvps, 2), "PB 比率": round(pb_ratio, 2), "股東權益報酬率 (ROE)": round(roe, 2), "每股盈利 (EPS)": round(eps, 4) if eps is not None else None
             })
 
     with col2:
