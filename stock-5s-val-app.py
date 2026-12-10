@@ -11,6 +11,26 @@ st.title("🚀  股票長勝法則 - 全自動即時估值與 CCASS 籌碼監控
 st.caption("本系統已對接 yfinance API 與 CCASS 爬蟲，實現一鍵自動化數據抓取與 5S 矩陣計算。")
 
 # ==================== 核心功能：自動化數據抓取函數 ====================
+# 港股中文名對照表（yfinance 只提供英文公司名；對照表以外顯示英文名）
+HK_NAME_MAP = {
+    "0005": "匯豐控股", "0016": "新鴻基地產", "0020": "商湯",
+    "0330": "思捷環球", "0382": "中滙集團", "0388": "香港交易所",
+    "0610": "惠記集團", "0700": "騰訊控股", "0799": "IGG",
+    "0811": "新華文軒", "0857": "中國石油股份", "0883": "中國海洋石油",
+    "0932": "順騰國際控股", "0941": "中國移動", "1118": "高力集團",
+    "1299": "友邦保險", "1358": "普華和順", "1398": "工商銀行",
+    "1652": "福森藥業", "1745": "旅橙文化", "1772": "贛鋒鋰業",
+    "1817": "慕尚集團", "1890": "中國科培", "2318": "中國平安",
+    "2331": "李寧", "2628": "中國人壽", "3998": "波司登",
+    "8080": "北亞策略", "9988": "阿里巴巴", "NVDA": "英偉達",
+}
+
+
+def hk_zh_name(ticker_code):
+    code = ticker_code.strip().upper().split('.')[0].zfill(4)
+    return HK_NAME_MAP.get(code)
+
+
 def _pos_num(v):
     """只接受 >0 的實數；None / NaN / 0 / 負數一律當 0（yfinance 缺漏值經常係 NaN，唔係 None）"""
     try:
@@ -45,6 +65,7 @@ def fetch_financial_data(ticker_code):
         info = stock.info
 
         comp_name = info.get('longName', '未知公司')
+        comp_name_zh = hk_zh_name(ticker_code) or comp_name
         # 注意：yfinance 的 info 經常缺 currentPrice / sharesOutstanding
         # （值為 None 或 NaN 時 dict.get 的預設值唔會生效），要用多重後備
         current_price = _pos_num(info.get('currentPrice')) or _pos_num(info.get('regularMarketPrice'))
@@ -95,7 +116,8 @@ def fetch_financial_data(ticker_code):
         total_liability = balance_sheet.loc['Total Liabilities Net Minority Interest'].iloc[0] if 'Total Liabilities Net Minority Interest' in balance_sheet.index else balance_sheet.loc['Total Liabilities'].iloc[0] if 'Total Liabilities' in balance_sheet.index else 0
 
         return {
-            "success": True, "comp_name": comp_name, "current_price": current_price, "total_shares": total_shares,
+            "success": True, "comp_name": comp_name, "comp_name_zh": comp_name_zh, "ticker": ticker_code,
+            "current_price": current_price, "total_shares": total_shares,
             "ocf": ocf, "ce": ce, "equity": equity, "inventory": inventory, "ar": ar, "cash": cash, "tl": total_liability,
             "net_income": net_income
         }
@@ -263,7 +285,7 @@ def scan_near_marvelous(ticker_list, threshold_pct):
                     zone = "🟡 尚有距離 (≤50%)"
                 results.append({
                     "股票代碼": ticker,
-                    "公司名稱": res['comp_name'],
+                    "公司名稱": res['comp_name_zh'],
                     "即時股價 ($)": round(cp, 2),
                     "筍價 ($)": round(marv_p, 2),
                     "打劫價 ($)": round(min_p, 2),
@@ -394,7 +416,8 @@ if 'search_triggered' in st.session_state and st.session_state['fin_res']['succe
     marvelous_price = min_price * 1.5 if min_price > 0 else current_price * 0.6
     maximum_price = marvelous_price * 2.0
 
-    st.success(f"已成功自動更新數據！公司名稱: **{data['comp_name']}** | 即時股價: **${current_price}**")
+    st.header(f"{data['comp_name_zh']} ({data['ticker']})")
+    st.success(f"已成功自動更新數據！公司名稱: **{data['comp_name_zh']} ({data['ticker']})** | 即時股價: **${current_price}**")
 
     if current_price <= 0 or total_shares <= 0:
         st.warning("⚠️ yfinance 未能提供即時股價或總股數，BVPS、PB、EPS 及 5S 價格未能準確計算。請稍後再試，或改用另一隻股票。")
